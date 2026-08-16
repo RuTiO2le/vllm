@@ -47,7 +47,11 @@ class LayerExecutionBlock:
 
 @dataclass(frozen=True)
 class LayerExecutionPlan:
-    """Layer order and request-dependent token participation."""
+    """Public layer plan consumed by in-tree and out-of-tree model code.
+
+    Out-of-tree dynamic-depth model implementations use this extension point
+    to execute the request-dependent layer schedule built by the V1 worker.
+    """
 
     wave_order: tuple[LayerExecutionWave, ...]
     token_masks: tuple[torch.Tensor, ...]
