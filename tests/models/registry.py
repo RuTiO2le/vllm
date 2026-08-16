@@ -491,6 +491,33 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
         "pfnet/plamo-3-nict-2b-base",
         trust_remote_code=True,
     ),
+    "PolarLlamaForCausalLM": _HfExamplesInfo(
+        "TinyLlama/TinyLlama-1.1B-Chat-v1.0",
+        hf_overrides={
+            "architectures": ["PolarLlamaForCausalLM"],
+            "polar_segmentation": [4, 4, 4, 4, 4, 2],
+        },
+        enforce_eager=True,
+        use_original_num_layers=True,
+    ),
+    "PolarQwen2ForCausalLM": _HfExamplesInfo(
+        "Qwen/Qwen2.5-0.5B-Instruct",
+        hf_overrides={
+            "architectures": ["PolarQwen2ForCausalLM"],
+            "polar_segmentation": [4, 4, 4, 4, 4, 4],
+        },
+        enforce_eager=True,
+        use_original_num_layers=True,
+    ),
+    "PolarQwen3ForCausalLM": _HfExamplesInfo(
+        "Qwen/Qwen3-0.6B",
+        hf_overrides={
+            "architectures": ["PolarQwen3ForCausalLM"],
+            "polar_segmentation": [4, 4, 4, 4, 4, 4, 4],
+        },
+        enforce_eager=True,
+        use_original_num_layers=True,
+    ),
     "Qwen2ForCausalLM": _HfExamplesInfo(
         "Qwen/Qwen2-0.5B-Instruct",
         extras={

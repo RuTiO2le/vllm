@@ -3,7 +3,7 @@
 
 from dataclasses import dataclass
 from functools import cached_property
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from vllm.config.ec_manager_config import EncoderCacheManagerMetadata
 
@@ -41,6 +41,10 @@ class NewRequestData:
     block_ids: tuple[list[int], ...]
     num_computed_tokens: int
     lora_request: LoRARequest | None
+    polar_ops: Any | None = None
+    polar_ops_provided: bool = False
+    polar_program: Any | None = None
+    polar_program_provided: bool = False
     prompt_embeds: "torch.Tensor | None" = None
     prompt_is_token_ids: list[bool] | None = None
 
@@ -63,6 +67,10 @@ class NewRequestData:
             block_ids=block_ids,
             num_computed_tokens=request.num_computed_tokens,
             lora_request=request.lora_request,
+            polar_ops=request.polar_ops,
+            polar_ops_provided=request.polar_ops_provided,
+            polar_program=request.polar_program,
+            polar_program_provided=request.polar_program_provided,
             prompt_embeds=request.prompt_embeds,
             prompt_is_token_ids=request.prompt_is_token_ids,
             prefill_token_ids=prefill_token_ids,
@@ -82,6 +90,10 @@ class NewRequestData:
             f"block_ids={self.block_ids},"
             f"num_computed_tokens={self.num_computed_tokens},"
             f"lora_request={self.lora_request},"
+            f"polar_ops={self.polar_ops},"
+            f"polar_ops_provided={self.polar_ops_provided},"
+            f"polar_program={self.polar_program},"
+            f"polar_program_provided={self.polar_program_provided},"
             f"prompt_embeds_shape={prompt_embeds_shape}"
             ")"
         )
@@ -107,6 +119,10 @@ class NewRequestData:
             f"block_ids={self.block_ids},"
             f"num_computed_tokens={self.num_computed_tokens},"
             f"lora_request={self.lora_request},"
+            f"polar_ops={self.polar_ops},"
+            f"polar_ops_provided={self.polar_ops_provided},"
+            f"polar_program={self.polar_program},"
+            f"polar_program_provided={self.polar_program_provided},"
             f"prompt_embeds_shape={prompt_embeds_shape}"
             ")"
         )
