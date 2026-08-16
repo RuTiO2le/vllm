@@ -6,21 +6,26 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, TypeAlias
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeAlias
 
 import numpy as np
 import torch
 
 import vllm.envs as envs
 from vllm.config import VllmConfig
+from vllm.logger import init_logger
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
 if TYPE_CHECKING:
     from vllm.sampling_params import SamplingParams
     from vllm.v1.worker.gpu_input_batch import InputBatch
+
+logger = init_logger(__name__)
 
 __all__ = (
     "LayerExecutionPlan",
@@ -31,10 +36,12 @@ __all__ = (
     "validate_request_overrides",
 )
 
-_POLAR_OPS = frozenset(("skip", "keep"))
+_POLAR_OPS = frozenset(("skip", "keep", "repeat"))
 PolarSegment: TypeAlias = tuple[int, int, str]
 PolarProgram: TypeAlias = tuple[PolarSegment, ...]
-LayerExecutionWave: TypeAlias = int
+PolarExecution: TypeAlias = tuple[int, int]
+PolarProgramMultiset: TypeAlias = tuple[tuple[PolarProgram, int], ...]
+LayerExecutionWave: TypeAlias = tuple[int, int, int]
 
 
 @dataclass(frozen=True)
@@ -66,12 +73,40 @@ class LayerExecutionPlan:
     exec_mode: str
     attn_metadata_by_id: tuple[dict[str, Any], ...]
     slot_mappings_by_id: tuple[dict[str, torch.Tensor], ...]
+    order_cache_hit: bool
+    order_build_ms: float
+    greedy_wave_count: int
+    cohort_fallback: bool
+    cohort_count: int
     compact_metadata_cache: dict[tuple[int, int], Any]
+
+
+class _PolarSchedule(NamedTuple):
+    wave_order: tuple[LayerExecutionWave, ...]
+    participant_program_indices: tuple[tuple[int, ...], ...]
+    greedy_wave_count: int
+    cohort_fallback: bool
 
 
 @dataclass(frozen=True)
 class _PolarSegmentConfig:
     segmentation: tuple[int, ...]
+    repeatable_segments: tuple[int, ...]
+    wave_order: tuple[LayerExecutionWave, ...]
+    segment_wave_indices: tuple[tuple[int, int | None], ...]
+
+
+def _expand_polar_program(program: PolarProgram) -> tuple[PolarExecution, ...]:
+    executions: list[PolarExecution] = []
+    for start, size, op in program:
+        if op == "skip":
+            continue
+        executions.extend((layer_idx, 0) for layer_idx in range(start, start + size))
+        if op == "repeat":
+            executions.extend(
+                (layer_idx, 1) for layer_idx in range(start, start + size)
+            )
+    return tuple(executions)
 
 
 def _validate_polar_program(
@@ -81,7 +116,8 @@ def _validate_polar_program(
 ) -> PolarProgram:
     expectation = (
         "a list of contiguous [start, size, op] segments covering model depth "
-        f"{depth}, with sizes from 1 to 4 and ops chosen from 'skip' and 'keep'"
+        f"{depth}, with sizes from 1 to 4 and ops chosen from "
+        "'skip', 'keep', and 'repeat'"
     )
     if not isinstance(polar_program, list):
         raise ValueError(
@@ -98,11 +134,6 @@ def _validate_polar_program(
                 f"{segment!r} at index {segment_idx}; expected {expectation}"
             )
         start, size, op = segment
-        if op == "repeat":
-            raise ValueError(
-                f"Request {req_id!r} asks to repeat a layer segment, but this "
-                "build supports skipping only"
-            )
         if (
             not isinstance(start, int)
             or isinstance(start, bool)
@@ -126,10 +157,16 @@ def _validate_polar_program(
             f"Request {req_id!r} has invalid polar_program {polar_program!r}; "
             f"segments cover depth {expected_start}, expected {depth}"
         )
-    if all(op == "skip" for _start, _size, op in program):
+    executions = _expand_polar_program(program)
+    if not executions:
         raise ValueError(
             f"Request {req_id!r} has polar_program {polar_program!r} that "
             "executes no layers"
+        )
+    if len(executions) != len(set(executions)):
+        raise ValueError(
+            f"Request {req_id!r} has polar_program {polar_program!r} with more "
+            "than one repeat instance per layer"
         )
     return program
 
@@ -154,6 +191,88 @@ def _build_default_polar_program(depth: int) -> PolarProgram:
         program.append((start, size, "keep"))
         start += size
     return tuple(program)
+
+
+def _polar_program_multiset(
+    programs: Sequence[PolarProgram],
+) -> PolarProgramMultiset:
+    return tuple(sorted(Counter(programs).items()))
+
+
+def _is_subsequence(
+    program: tuple[PolarExecution, ...],
+    order: tuple[PolarExecution, ...] | list[PolarExecution],
+) -> bool:
+    cursor = 0
+    for execution in order:
+        if cursor < len(program) and execution == program[cursor]:
+            cursor += 1
+    return cursor == len(program)
+
+
+def _build_polar_schedule(
+    program_multiset: PolarProgramMultiset,
+    wave_budget: int,
+) -> _PolarSchedule:
+    """Build a greedy common supersequence for a multiset of programs."""
+    programs = tuple(program for program, _count in program_multiset)
+    counts = tuple(count for _program, count in program_multiset)
+    expanded = tuple(_expand_polar_program(program) for program in programs)
+    cursors = [0] * len(programs)
+    greedy_order: list[PolarExecution] = []
+    greedy_participants: list[tuple[int, ...]] = []
+
+    while True:
+        frontiers: dict[PolarExecution, list[int]] = defaultdict(list)
+        for program_idx, executions in enumerate(expanded):
+            cursor = cursors[program_idx]
+            if cursor < len(executions):
+                frontiers[executions[cursor]].append(program_idx)
+        if not frontiers:
+            break
+        selected = min(
+            frontiers,
+            key=lambda execution: (
+                -sum(counts[index] for index in frontiers[execution]),
+                execution,
+            ),
+        )
+        participants = tuple(frontiers[selected])
+        remaining_before = sum(
+            len(executions) - cursor
+            for executions, cursor in zip(expanded, cursors, strict=True)
+        )
+        for program_idx in participants:
+            cursors[program_idx] += 1
+        remaining_after = sum(
+            len(executions) - cursor
+            for executions, cursor in zip(expanded, cursors, strict=True)
+        )
+        assert remaining_after < remaining_before
+        greedy_order.append(selected)
+        greedy_participants.append(participants)
+
+    greedy_wave_count = len(greedy_order)
+    cohort_fallback = greedy_wave_count > wave_budget
+    if cohort_fallback:
+        order: list[PolarExecution] = []
+        participants_by_wave: list[tuple[int, ...]] = []
+        for program_idx, executions in enumerate(expanded):
+            order.extend(executions)
+            participants_by_wave.extend((program_idx,) for _ in executions)
+    else:
+        order = greedy_order
+        participants_by_wave = greedy_participants
+
+    assert all(_is_subsequence(executions, order) for executions in expanded)
+    return _PolarSchedule(
+        wave_order=tuple(
+            (layer_idx, 1, instance_idx) for layer_idx, instance_idx in order
+        ),
+        participant_program_indices=tuple(participants_by_wave),
+        greedy_wave_count=greedy_wave_count,
+        cohort_fallback=cohort_fallback,
+    )
 
 
 def _validate_polar_segmentation(model_config: Any) -> tuple[int, ...] | None:
@@ -194,32 +313,117 @@ def _is_polar_model(model_config: Any) -> bool:
     )
 
 
+def _validate_polar_wave_budget(model_config: Any, depth: int) -> int:
+    config = model_config.hf_config.get_text_config()
+    budget = getattr(config, "polar_wave_budget", None)
+    if budget is None:
+        return 3 * depth
+    if not isinstance(budget, int) or isinstance(budget, bool) or budget <= 0:
+        raise ValueError(
+            f"polar_wave_budget must be a positive integer, got {budget!r}"
+        )
+    return budget
+
+
+def _build_polar_wave_order(
+    segmentation: tuple[int, ...],
+    repeatable_segments: tuple[int, ...],
+) -> tuple[LayerExecutionWave, ...]:
+    repeatable = frozenset(repeatable_segments)
+    waves: list[LayerExecutionWave] = []
+    start = 0
+    for segment_idx, size in enumerate(segmentation):
+        waves.append((start, size, 0))
+        if segment_idx in repeatable:
+            waves.append((start, size, 1))
+        start += size
+    return tuple(waves)
+
+
+def _validate_polar_repeatable_segments(
+    model_config: Any,
+    segment_count: int,
+) -> tuple[int, ...]:
+    config = model_config.hf_config.get_text_config()
+    repeatable_segments = getattr(config, "polar_repeatable_segments", None)
+    if repeatable_segments is None:
+        return tuple(range(segment_count))
+    expectation = f"a list of unique segment indices from 0 to {segment_count - 1}"
+    if not isinstance(repeatable_segments, list):
+        raise ValueError(
+            "polar_repeatable_segments must be "
+            f"{expectation}, got {repeatable_segments!r}"
+        )
+    normalized: list[int] = []
+    for segment_idx in repeatable_segments:
+        if (
+            not isinstance(segment_idx, int)
+            or isinstance(segment_idx, bool)
+            or not 0 <= segment_idx < segment_count
+        ):
+            raise ValueError(
+                "polar_repeatable_segments contains invalid segment index "
+                f"{segment_idx!r} in {repeatable_segments!r}; expected "
+                f"{expectation}"
+            )
+        if segment_idx in normalized:
+            raise ValueError(
+                "polar_repeatable_segments contains duplicate segment index "
+                f"{segment_idx} in {repeatable_segments!r}; expected "
+                f"{expectation}"
+            )
+        normalized.append(segment_idx)
+    return tuple(normalized)
+
+
+def _build_polar_segment_wave_indices(
+    segment_count: int,
+    repeatable_segments: tuple[int, ...],
+) -> tuple[tuple[int, int | None], ...]:
+    repeatable = frozenset(repeatable_segments)
+    wave_idx = 0
+    indices: list[tuple[int, int | None]] = []
+    for segment_idx in range(segment_count):
+        keep_wave_idx = wave_idx
+        wave_idx += 1
+        repeat_wave_idx = None
+        if segment_idx in repeatable:
+            repeat_wave_idx = wave_idx
+            wave_idx += 1
+        indices.append((keep_wave_idx, repeat_wave_idx))
+    return tuple(indices)
+
+
 def _validate_polar_ops(
     req_id: str,
     polar_ops: Any,
     polar_ops_provided: bool,
     expected_segment_count: int,
+    repeatable_segments: tuple[int, ...],
 ) -> tuple[str, ...] | None:
     if not polar_ops_provided:
         return None
     expectation = (
-        f"a list of {expected_segment_count} entries chosen from 'skip' and 'keep'"
+        f"a list of {expected_segment_count} entries chosen from "
+        "'skip', 'keep', and 'repeat'"
     )
     if not isinstance(polar_ops, list) or len(polar_ops) != expected_segment_count:
         raise ValueError(
             f"Request {req_id!r} has invalid polar_ops {polar_ops!r}; "
             f"expected {expectation}"
         )
-    for op in polar_ops:
-        if op == "repeat":
-            raise ValueError(
-                f"Request {req_id!r} asks to repeat a layer segment, but this "
-                "build supports skipping only"
-            )
+    repeatable = frozenset(repeatable_segments)
+    for segment_idx, op in enumerate(polar_ops):
         if not isinstance(op, str) or op not in _POLAR_OPS:
             raise ValueError(
                 f"Request {req_id!r} has invalid polar_ops value {op!r} in "
                 f"{polar_ops!r}; expected {expectation}"
+            )
+        if op == "repeat" and segment_idx not in repeatable:
+            raise ValueError(
+                f"Request {req_id!r} asks to repeat segment {segment_idx}, "
+                "but polar_repeatable_segments is configured as "
+                f"{list(repeatable_segments)!r}"
             )
     if all(op == "skip" for op in polar_ops):
         raise ValueError(
@@ -260,6 +464,7 @@ def _validate_polar_request_overrides(
                 polar_ops,
                 True,
                 len(segment_config.segmentation),
+                segment_config.repeatable_segments,
             ),
             None,
         )
@@ -289,6 +494,7 @@ def combine_cache_salt(
     cache_salt: str | None,
     polar_ops: list[Any] | None = None,
     polar_segmentation: list[Any] | None = None,
+    polar_repeatable_segments: list[Any] | None = None,
     *,
     polar_program: list[Any] | None = None,
 ) -> str:
@@ -298,6 +504,7 @@ def combine_cache_salt(
         if polar_program is not None
         else {
             "ops": polar_ops,
+            "repeatable_segments": polar_repeatable_segments,
             "segmentation": polar_segmentation,
         }
     )
@@ -355,10 +562,16 @@ def get_cache_salt(
             polar_ops = extra_args["polar_ops"]
         if not isinstance(polar_ops, list) or not isinstance(segmentation, list):
             return cache_salt
+        repeatable_segments = getattr(config, "polar_repeatable_segments", None)
+        if repeatable_segments is None:
+            repeatable_segments = list(range(len(segmentation)))
+        elif not isinstance(repeatable_segments, list):
+            return cache_salt
         return combine_cache_salt(
             cache_salt,
             polar_ops,
             segmentation,
+            repeatable_segments,
         )
     except (TypeError, ValueError):
         return cache_salt
@@ -536,19 +749,24 @@ class PolarRuntime:
         *,
         depth: int,
         segment_config: _PolarSegmentConfig | None,
+        engine_program: PolarProgram | None,
         default_program: PolarProgram,
+        wave_budget: int,
         exec_mode: str,
         device: torch.device,
     ) -> None:
         self.depth = depth
         self._segment_config = segment_config
+        self.engine_program = engine_program
         self.default_program = default_program
+        self.wave_budget = wave_budget
         self.exec_mode = exec_mode
         self.device = device
         self._participation_cache_key: Any | None = None
         self._participation_cache: torch.Tensor | None = None
         self._request_indices_cache: tuple[torch.Tensor, ...] | None = None
         self._request_indices_cpu_cache: tuple[torch.Tensor, ...] | None = None
+        self._order_cache: dict[PolarProgramMultiset, _PolarSchedule] = {}
 
     @classmethod
     def from_config(
@@ -565,8 +783,21 @@ class PolarRuntime:
         if segmentation is None:
             segment_config = None
         else:
+            repeatable_segments = _validate_polar_repeatable_segments(
+                model_config,
+                len(segmentation),
+            )
             segment_config = _PolarSegmentConfig(
                 segmentation=segmentation,
+                repeatable_segments=repeatable_segments,
+                wave_order=_build_polar_wave_order(
+                    segmentation,
+                    repeatable_segments,
+                ),
+                segment_wave_indices=_build_polar_segment_wave_indices(
+                    len(segmentation),
+                    repeatable_segments,
+                ),
             )
 
         config = model_config.hf_config.get_text_config()
@@ -584,7 +815,9 @@ class PolarRuntime:
         return cls(
             depth=depth,
             segment_config=segment_config,
+            engine_program=engine_program,
             default_program=engine_program or _build_default_polar_program(depth),
+            wave_budget=_validate_polar_wave_budget(model_config, depth),
             exec_mode=envs.VLLM_POLAR_EXEC_MODE,
             device=device,
         )
@@ -616,29 +849,101 @@ class PolarRuntime:
         if num_reqs == 0:
             return None
 
-        segment_config = self._segment_config
-        programs = tuple(
-            program
-            or (
-                _polar_program_from_ops(segment_config.segmentation, ops)
-                if ops is not None and segment_config is not None
-                else self.default_program
-            )
-            for program, ops in zip(
-                input_batch.polar_programs[:num_reqs],
-                input_batch.polar_ops[:num_reqs],
-                strict=True,
-            )
+        has_program_override = any(
+            program is not None for program in input_batch.polar_programs[:num_reqs]
         )
-        wave_order = tuple(range(self.depth))
-        participation_key: Any = programs
+        segment_config = self._segment_config
+        order_cache_hit = True
+        order_build_ms = 0.0
+        cohort_fallback = False
+        cohort_count = 1
         participation_cpu: np.ndarray | None = None
-        if participation_key != self._participation_cache_key:
-            participation_cpu = np.zeros((num_reqs, self.depth), dtype=np.bool_)
-            for req_idx, program in enumerate(programs):
-                for start, size, op in program:
-                    if op == "keep":
-                        participation_cpu[req_idx, start : start + size] = True
+
+        if (
+            segment_config is not None
+            and self.engine_program is None
+            and not has_program_override
+        ):
+            wave_order = segment_config.wave_order
+            default_ops = ("keep",) * len(segment_config.segmentation)
+            request_ops = tuple(
+                polar_ops or default_ops
+                for polar_ops in input_batch.polar_ops[:num_reqs]
+            )
+            participation_key: Any = ("fixed", request_ops)
+            if participation_key != self._participation_cache_key:
+                participation_cpu = np.zeros(
+                    (num_reqs, len(wave_order)), dtype=np.bool_
+                )
+                for req_idx, ops in enumerate(request_ops):
+                    for segment_idx, op in enumerate(ops):
+                        keep_wave_idx, repeat_wave_idx = (
+                            segment_config.segment_wave_indices[segment_idx]
+                        )
+                        participation_cpu[req_idx, keep_wave_idx] = op != "skip"
+                        if repeat_wave_idx is not None:
+                            participation_cpu[req_idx, repeat_wave_idx] = op == "repeat"
+            greedy_wave_count = len(wave_order)
+        else:
+            programs = tuple(
+                program
+                or (
+                    _polar_program_from_ops(segment_config.segmentation, ops)
+                    if ops is not None and segment_config is not None
+                    else self.default_program
+                )
+                for program, ops in zip(
+                    input_batch.polar_programs[:num_reqs],
+                    input_batch.polar_ops[:num_reqs],
+                    strict=True,
+                )
+            )
+            program_multiset = _polar_program_multiset(programs)
+            cohort_count = len(program_multiset)
+            order_start = time.perf_counter()
+            schedule = self._order_cache.get(program_multiset)
+            order_cache_hit = schedule is not None
+            if schedule is None:
+                schedule = _build_polar_schedule(program_multiset, self.wave_budget)
+                if len(self._order_cache) >= 128:
+                    self._order_cache.pop(next(iter(self._order_cache)))
+                self._order_cache[program_multiset] = schedule
+                if schedule.cohort_fallback:
+                    logger.warning(
+                        "PoLar greedy wave order exceeded the budget; scheduling "
+                        "requests as %d program cohorts (greedy_waves=%d, "
+                        "budget=%d, cohort_waves=%d)",
+                        cohort_count,
+                        schedule.greedy_wave_count,
+                        self.wave_budget,
+                        len(schedule.wave_order),
+                    )
+            order_build_ms = (time.perf_counter() - order_start) * 1000
+            wave_order = schedule.wave_order
+            greedy_wave_count = schedule.greedy_wave_count
+            cohort_fallback = schedule.cohort_fallback
+            participation_key = ("program", programs, wave_order)
+            if participation_key != self._participation_cache_key:
+                requests_by_program = tuple(
+                    np.flatnonzero(
+                        np.fromiter(
+                            (program == candidate for candidate in programs),
+                            dtype=np.bool_,
+                            count=num_reqs,
+                        )
+                    )
+                    for program, _count in program_multiset
+                )
+                participation_cpu = np.zeros(
+                    (num_reqs, len(wave_order)), dtype=np.bool_
+                )
+                for wave_idx, participant_programs in enumerate(
+                    schedule.participant_program_indices
+                ):
+                    for program_idx in participant_programs:
+                        participation_cpu[
+                            requests_by_program[program_idx], wave_idx
+                        ] = True
 
         if participation_key != self._participation_cache_key:
             assert participation_cpu is not None
@@ -752,6 +1057,11 @@ class PolarRuntime:
             exec_mode=self.exec_mode,
             attn_metadata_by_id=tuple({} for _ in token_masks_by_id),
             slot_mappings_by_id=tuple({} for _ in token_masks_by_id),
+            order_cache_hit=order_cache_hit,
+            order_build_ms=order_build_ms,
+            greedy_wave_count=greedy_wave_count,
+            cohort_fallback=cohort_fallback,
+            cohort_count=cohort_count,
             compact_metadata_cache={},
         )
 

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Inference-only Qwen3 model with per-request layer skipping."""
+"""Inference-only Qwen3 model with per-request PoLar programs."""
 
 import torch
 from torch import nn
@@ -16,6 +16,7 @@ from .polar_qwen import (
     PolarAttentionBase,
     PolarDecoderLayerMixin,
     PolarModelMixin,
+    attention_instances_for_layer,
     initialize_polar_causal_lm,
 )
 from .qwen2 import Qwen2Model
@@ -30,6 +31,7 @@ class PolarQwen3Attention(PolarAttentionBase):
     def __init__(
         self,
         config: Qwen3Config,
+        instances: tuple[int, ...],
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
@@ -54,6 +56,8 @@ class PolarQwen3Attention(PolarAttentionBase):
             qkv_bias=getattr(config, "attention_bias", False),
             rope_parameters=config.rope_parameters,
             max_position=config.max_position_embeddings,
+            instances=instances,
+            depth=config.num_hidden_layers,
             cache_config=cache_config,
             quant_config=quant_config,
             prefix=prefix,
@@ -92,8 +96,10 @@ class PolarQwen3DecoderLayer(PolarDecoderLayerMixin, nn.Module):
         super().__init__()
         self.hidden_size = config.hidden_size
         set_default_rope_theta(config, default_theta=1000000)
+        instances = attention_instances_for_layer(config, prefix, _ARCHITECTURE)
         self.self_attn = PolarQwen3Attention(
             config=config,
+            instances=instances,
             cache_config=cache_config,
             quant_config=quant_config,
             prefix=f"{prefix}.self_attn",
