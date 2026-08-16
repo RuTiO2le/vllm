@@ -42,6 +42,8 @@ class CachedRequestState:
     block_ids: tuple[list[int], ...]
     num_computed_tokens: int
     output_token_ids: list[int]
+    polar_ops: tuple[str, ...] | None = None
+    polar_program: tuple[tuple[int, int, str], ...] | None = None
 
     mrope_positions: torch.Tensor | None = None
     mrope_position_delta: int | None = None
@@ -126,6 +128,8 @@ class InputBatch:
 
         self._req_ids: list[str | None] = []
         self.req_id_to_index: dict[str, int] = {}
+        self.polar_ops: list[tuple[str, ...] | None] = []
+        self.polar_programs: list[tuple[tuple[int, int, str], ...] | None] = []
 
         # TODO(woosuk): This buffer could be too large if max_model_len is big.
         # Find a way to reduce the CPU memory usage.
@@ -358,10 +362,14 @@ class InputBatch:
             self._req_ids.append(req_id)
             self.req_output_token_ids.append(request.output_token_ids)
             self.spec_token_ids.append([])
+            self.polar_ops.append(request.polar_ops)
+            self.polar_programs.append(request.polar_program)
         else:
             self._req_ids[req_index] = req_id
             self.req_output_token_ids[req_index] = request.output_token_ids
             self.spec_token_ids[req_index].clear()
+            self.polar_ops[req_index] = request.polar_ops
+            self.polar_programs[req_index] = request.polar_program
 
         self.req_id_to_index[req_id] = req_index
 
@@ -545,6 +553,8 @@ class InputBatch:
         self._req_ids[req_index] = None
         self.req_output_token_ids[req_index] = None
         self.spec_token_ids[req_index].clear()
+        self.polar_ops[req_index] = None
+        self.polar_programs[req_index] = None
         self.block_table.clear_row(req_index)
 
         # LoRA
@@ -600,6 +610,14 @@ class InputBatch:
         self.spec_token_ids[i1], self.spec_token_ids[i2] = (
             self.spec_token_ids[i2],
             self.spec_token_ids[i1],
+        )
+        self.polar_ops[i1], self.polar_ops[i2] = (
+            self.polar_ops[i2],
+            self.polar_ops[i1],
+        )
+        self.polar_programs[i1], self.polar_programs[i2] = (
+            self.polar_programs[i2],
+            self.polar_programs[i1],
         )
         assert old_id_i1 is not None and old_id_i2 is not None
         self.req_id_to_index[old_id_i1], self.req_id_to_index[old_id_i2] = (
@@ -726,6 +744,8 @@ class InputBatch:
             self._req_ids.clear()
             self.req_output_token_ids.clear()
             self.spec_token_ids.clear()
+            self.polar_ops.clear()
+            self.polar_programs.clear()
             return
 
         # NOTE(woosuk): This function assumes that the empty_req_indices
@@ -752,6 +772,10 @@ class InputBatch:
             self._req_ids[last_req_index] = None
             self.req_output_token_ids[empty_index] = output_token_ids
             self.req_output_token_ids[last_req_index] = None
+            self.polar_ops[empty_index] = self.polar_ops[last_req_index]
+            self.polar_ops[last_req_index] = None
+            self.polar_programs[empty_index] = self.polar_programs[last_req_index]
+            self.polar_programs[last_req_index] = None
             self.req_id_to_index[req_id] = empty_index
 
             num_tokens = self._get_active_token_count(last_req_index)
@@ -836,6 +860,8 @@ class InputBatch:
         del self._req_ids[num_reqs:]
         del self.req_output_token_ids[num_reqs:]
         del self.spec_token_ids[num_reqs:]
+        del self.polar_ops[num_reqs:]
+        del self.polar_programs[num_reqs:]
 
     def refresh_metadata(self):
         """Apply any batch updates to sampling metadata."""
