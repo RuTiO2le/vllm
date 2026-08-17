@@ -677,6 +677,8 @@ class VllmConfig:
             return False
 
         architectures = getattr(model_config, "architectures", [])
+        if "Qwen3DynamicDepthForCausalLM" in architectures:
+            return False
         default_architectures = default_v2_model_runner_architectures()
         is_default_v2_architecture = any(
             arch in default_architectures for arch in architectures

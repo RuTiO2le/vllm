@@ -42,6 +42,7 @@ class CachedRequestState:
     block_ids: tuple[list[int], ...]
     num_computed_tokens: int
     output_token_ids: list[int]
+    active_layers: tuple[int, ...] | None = None
 
     mrope_positions: torch.Tensor | None = None
     mrope_position_delta: int | None = None
@@ -126,6 +127,7 @@ class InputBatch:
 
         self._req_ids: list[str | None] = []
         self.req_id_to_index: dict[str, int] = {}
+        self.active_layers: list[tuple[int, ...] | None] = []
 
         # TODO(woosuk): This buffer could be too large if max_model_len is big.
         # Find a way to reduce the CPU memory usage.
@@ -358,10 +360,12 @@ class InputBatch:
             self._req_ids.append(req_id)
             self.req_output_token_ids.append(request.output_token_ids)
             self.spec_token_ids.append([])
+            self.active_layers.append(request.active_layers)
         else:
             self._req_ids[req_index] = req_id
             self.req_output_token_ids[req_index] = request.output_token_ids
             self.spec_token_ids[req_index].clear()
+            self.active_layers[req_index] = request.active_layers
 
         self.req_id_to_index[req_id] = req_index
 
@@ -545,6 +549,7 @@ class InputBatch:
         self._req_ids[req_index] = None
         self.req_output_token_ids[req_index] = None
         self.spec_token_ids[req_index].clear()
+        self.active_layers[req_index] = None
         self.block_table.clear_row(req_index)
 
         # LoRA
@@ -600,6 +605,10 @@ class InputBatch:
         self.spec_token_ids[i1], self.spec_token_ids[i2] = (
             self.spec_token_ids[i2],
             self.spec_token_ids[i1],
+        )
+        self.active_layers[i1], self.active_layers[i2] = (
+            self.active_layers[i2],
+            self.active_layers[i1],
         )
         assert old_id_i1 is not None and old_id_i2 is not None
         self.req_id_to_index[old_id_i1], self.req_id_to_index[old_id_i2] = (
@@ -726,6 +735,7 @@ class InputBatch:
             self._req_ids.clear()
             self.req_output_token_ids.clear()
             self.spec_token_ids.clear()
+            self.active_layers.clear()
             return
 
         # NOTE(woosuk): This function assumes that the empty_req_indices
@@ -752,6 +762,8 @@ class InputBatch:
             self._req_ids[last_req_index] = None
             self.req_output_token_ids[empty_index] = output_token_ids
             self.req_output_token_ids[last_req_index] = None
+            self.active_layers[empty_index] = self.active_layers[last_req_index]
+            self.active_layers[last_req_index] = None
             self.req_id_to_index[req_id] = empty_index
 
             num_tokens = self._get_active_token_count(last_req_index)
@@ -836,6 +848,7 @@ class InputBatch:
         del self._req_ids[num_reqs:]
         del self.req_output_token_ids[num_reqs:]
         del self.spec_token_ids[num_reqs:]
+        del self.active_layers[num_reqs:]
 
     def refresh_metadata(self):
         """Apply any batch updates to sampling metadata."""

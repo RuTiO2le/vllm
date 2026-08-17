@@ -491,6 +491,14 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
         "pfnet/plamo-3-nict-2b-base",
         trust_remote_code=True,
     ),
+    "Qwen3DynamicDepthForCausalLM": _HfExamplesInfo(
+        "Qwen/Qwen3-0.6B",
+        hf_overrides={
+            "architectures": ["Qwen3DynamicDepthForCausalLM"],
+        },
+        enforce_eager=True,
+        use_original_num_layers=True,
+    ),
     "Qwen2ForCausalLM": _HfExamplesInfo(
         "Qwen/Qwen2-0.5B-Instruct",
         extras={

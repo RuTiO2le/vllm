@@ -219,6 +219,10 @@ from vllm.v1.worker.cp_utils import (
     prepare_dcp_dummy_context_metadata,
 )
 from vllm.v1.worker.dp_utils import coordinate_batch_across_dp
+from vllm.v1.worker.dynamic_depth import (
+    DynamicDepthRuntime,
+    validate_request_active_layers,
+)
 from vllm.v1.worker.ec_connector_model_runner_mixin import ECConnectorModelRunnerMixin
 from vllm.v1.worker.gpu.attn_utils import _reshape_attention_kv_cache
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
@@ -516,6 +520,9 @@ class GPUModelRunner(
         self.scheduler_config = vllm_config.scheduler_config
         self.speculative_config = vllm_config.speculative_config
         self.observability_config = vllm_config.observability_config
+        self.dynamic_depth_runtime = DynamicDepthRuntime.from_config(
+            vllm_config, device
+        )
 
         model_config = self.model_config
         cache_config = self.cache_config
@@ -1341,6 +1348,10 @@ class GPUModelRunner(
                 to_update = model.pooler.get_pooling_updates(task)
                 to_update.apply(pooling_params)
 
+            active_layers = validate_request_active_layers(
+                self.dynamic_depth_runtime, new_req_data
+            )
+
             req_state = CachedRequestState(
                 req_id=req_id,
                 prompt_token_ids=new_req_data.prompt_token_ids,
@@ -1354,6 +1365,7 @@ class GPUModelRunner(
                 num_computed_tokens=new_req_data.num_computed_tokens,
                 output_token_ids=[],
                 lora_request=new_req_data.lora_request,
+                active_layers=active_layers,
             )
             self.requests[req_id] = req_state
             self.late_interaction_runner.register_request(req_id, pooling_params)
@@ -1499,6 +1511,12 @@ class GPUModelRunner(
                 # The request is resumed from preemption.
                 # Replace the existing block IDs with the new ones.
                 req_state.block_ids = new_block_ids
+                if self.dynamic_depth_runtime is not None:
+                    req_state.active_layers = (
+                        self.dynamic_depth_runtime.validate_cached_active_layers(
+                            req_id, req_state.active_layers
+                        )
+                    )
 
             if req_index is None:
                 # The request is not in the persistent batch.
@@ -1691,6 +1709,9 @@ class GPUModelRunner(
         req_state.prompt_embeds = new_req_data.prompt_embeds
         req_state.sampling_params = new_req_data.sampling_params
         req_state.pooling_params = new_req_data.pooling_params
+        req_state.active_layers = validate_request_active_layers(
+            self.dynamic_depth_runtime, new_req_data
+        )
         self.late_interaction_runner.register_request(req_id, req_state.pooling_params)
         req_state.block_ids = new_req_data.block_ids
         req_state.num_computed_tokens = new_req_data.num_computed_tokens
@@ -2362,6 +2383,7 @@ class GPUModelRunner(
         num_scheduled_tokens: dict[str, int] | None = None,
         cascade_attn_prefix_lens: list[list[int]] | None = None,
         slot_mappings: dict[int, torch.Tensor] | None = None,
+        layer_execution_plan: Any | None = None,
     ) -> tuple[PerLayerAttnMetadata, CommonAttentionMetadata | None]:
         """
         Returns:
@@ -2671,6 +2693,22 @@ class GPUModelRunner(
 
                 else:
                     _build_attn_group_metadata(kv_cache_gid, attn_gid, cm)
+                    if layer_execution_plan is not None:
+                        assert self.dynamic_depth_runtime is not None
+                        assert isinstance(attn_metadata, dict)
+                        self.dynamic_depth_runtime.build_attention_metadata(
+                            layer_execution_plan,
+                            kv_cache_gid,
+                            cm,
+                            attn_metadata,
+                            self.attn_groups[kv_cache_gid][attn_gid],
+                            cascade_attn_prefix_lens[kv_cache_gid][attn_gid]
+                            if cascade_attn_prefix_lens
+                            else 0,
+                            num_reqs,
+                            self.reorder_batch_threshold,
+                            self.input_batch,
+                        )
 
         if spec_decode_common_attn_metadata is not None and (
             num_reqs != num_reqs_padded or num_tokens != num_tokens_padded
@@ -4208,6 +4246,7 @@ class GPUModelRunner(
         num_reqs_padded: int,
         num_tokens_unpadded: int,
         ubatch_slices: "UBatchSlices | None" = None,
+        layer_execution_plan: Any | None = None,
     ) -> tuple[
         dict[int, torch.Tensor] | None,
         dict[str, torch.Tensor] | list[dict[str, torch.Tensor]] | None,
@@ -4262,6 +4301,11 @@ class GPUModelRunner(
         slot_mappings_by_layer: dict[str, torch.Tensor] = {}
         for gid, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups):
             slot_mapping = slot_mappings_by_gid[gid]
+            if layer_execution_plan is not None:
+                assert self.dynamic_depth_runtime is not None
+                self.dynamic_depth_runtime.mask_slot_mappings(
+                    layer_execution_plan, slot_mapping, kv_cache_group.layer_names
+                )
             for layer_name in kv_cache_group.layer_names:
                 slot_mappings_by_layer[layer_name] = slot_mapping
 
@@ -4486,6 +4530,26 @@ class GPUModelRunner(
             use_spec_decode = len(scheduler_output.scheduled_spec_decode_tokens) > 0
             ubatch_slices_attn = ubatch_slices_padded if pad_attn else ubatch_slices
 
+            layer_execution_plan = (
+                self.dynamic_depth_runtime.build_plan(
+                    self.input_batch,
+                    self.query_start_loc,
+                    num_tokens_padded
+                    if pad_attn or has_separate_kv_update
+                    else num_tokens_unpadded,
+                    num_tokens_unpadded,
+                )
+                if self.dynamic_depth_runtime is not None
+                and self.kv_cache_config.kv_cache_groups
+                else None
+            )
+            if self.dynamic_depth_runtime is not None:
+                self.dynamic_depth_runtime.validate_step(
+                    layer_execution_plan,
+                    ubatch_slices_padded,
+                    self._attn_group_iterator(),
+                )
+
             slot_mappings_by_group, slot_mappings = self._get_slot_mappings(
                 num_tokens_padded=num_tokens_padded
                 if pad_attn or has_separate_kv_update
@@ -4495,6 +4559,7 @@ class GPUModelRunner(
                 ),
                 num_tokens_unpadded=num_tokens_unpadded,
                 ubatch_slices=ubatch_slices_padded,
+                layer_execution_plan=layer_execution_plan,
             )
 
             attn_metadata, spec_decode_common_attn_metadata = (
@@ -4511,6 +4576,7 @@ class GPUModelRunner(
                     num_scheduled_tokens=scheduler_output.num_scheduled_tokens,
                     cascade_attn_prefix_lens=cascade_attn_prefix_lens,
                     slot_mappings=slot_mappings_by_group,
+                    layer_execution_plan=layer_execution_plan,
                 )
             )
 
@@ -4555,6 +4621,7 @@ class GPUModelRunner(
                 ubatch_slices=ubatch_slices_padded,
                 slot_mapping=slot_mappings,
                 skip_compiled=has_encoder_input,
+                layer_execution_plan=layer_execution_plan,
             ),
             record_function_or_nullcontext("gpu_model_runner: forward"),
             self.maybe_get_kv_connector_output(

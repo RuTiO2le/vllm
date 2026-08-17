@@ -103,6 +103,8 @@ class Request:
         self.kv_transfer_params: dict[str, Any] | None = None
         # E/P/D: Connector-specific encoder-cache transfer parameters.
         self.ec_transfer_params: dict[str, Any] | None = None
+        self.active_layers: Any | None = None
+        self.active_layers_provided = False
 
         if pooling_params is not None:
             # Pooling models.
@@ -121,6 +123,9 @@ class Request:
                 self.ec_transfer_params = sampling_params.extra_args.get(
                     "ec_transfer_params"
                 )
+                if "active_layers" in sampling_params.extra_args:
+                    self.active_layers = sampling_params.extra_args["active_layers"]
+                    self.active_layers_provided = True
                 self.kv_cache_report_mode = sampling_params.extra_args.get(
                     "kv_cache_report_mode", "incremental"
                 )

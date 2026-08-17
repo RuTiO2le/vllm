@@ -3,7 +3,7 @@
 
 from dataclasses import dataclass
 from functools import cached_property
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from vllm.config.ec_manager_config import EncoderCacheManagerMetadata
 
@@ -41,6 +41,8 @@ class NewRequestData:
     block_ids: tuple[list[int], ...]
     num_computed_tokens: int
     lora_request: LoRARequest | None
+    active_layers: Any | None = None
+    active_layers_provided: bool = False
     prompt_embeds: "torch.Tensor | None" = None
     prompt_is_token_ids: list[bool] | None = None
 
@@ -63,6 +65,8 @@ class NewRequestData:
             block_ids=block_ids,
             num_computed_tokens=request.num_computed_tokens,
             lora_request=request.lora_request,
+            active_layers=request.active_layers,
+            active_layers_provided=request.active_layers_provided,
             prompt_embeds=request.prompt_embeds,
             prompt_is_token_ids=request.prompt_is_token_ids,
             prefill_token_ids=prefill_token_ids,
@@ -82,6 +86,8 @@ class NewRequestData:
             f"block_ids={self.block_ids},"
             f"num_computed_tokens={self.num_computed_tokens},"
             f"lora_request={self.lora_request},"
+            f"active_layers={self.active_layers},"
+            f"active_layers_provided={self.active_layers_provided},"
             f"prompt_embeds_shape={prompt_embeds_shape}"
             ")"
         )
@@ -107,6 +113,8 @@ class NewRequestData:
             f"block_ids={self.block_ids},"
             f"num_computed_tokens={self.num_computed_tokens},"
             f"lora_request={self.lora_request},"
+            f"active_layers={self.active_layers},"
+            f"active_layers_provided={self.active_layers_provided},"
             f"prompt_embeds_shape={prompt_embeds_shape}"
             ")"
         )
