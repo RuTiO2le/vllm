@@ -219,13 +219,16 @@ from vllm.v1.worker.cp_utils import (
     prepare_dcp_dummy_context_metadata,
 )
 from vllm.v1.worker.dp_utils import coordinate_batch_across_dp
+from vllm.v1.worker.dynamic_depth import (
+    DynamicDepthRuntime,
+    validate_request_active_layers,
+)
 from vllm.v1.worker.ec_connector_model_runner_mixin import ECConnectorModelRunnerMixin
 from vllm.v1.worker.gpu.attn_utils import _reshape_attention_kv_cache
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 from vllm.v1.worker.gpu_ubatch_wrapper import UBatchWrapper
 from vllm.v1.worker.kv_connector_model_runner_mixin import KVConnectorModelRunnerMixin
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
-from vllm.v1.worker.polar import PolarRuntime, validate_request_overrides
 from vllm.v1.worker.ubatch_utils import (
     UBatchSlices,
     check_ubatch_thresholds,
@@ -517,7 +520,9 @@ class GPUModelRunner(
         self.scheduler_config = vllm_config.scheduler_config
         self.speculative_config = vllm_config.speculative_config
         self.observability_config = vllm_config.observability_config
-        self.polar_runtime = PolarRuntime.from_config(vllm_config, device)
+        self.dynamic_depth_runtime = DynamicDepthRuntime.from_config(
+            vllm_config, device
+        )
 
         model_config = self.model_config
         cache_config = self.cache_config
@@ -1343,8 +1348,8 @@ class GPUModelRunner(
                 to_update = model.pooler.get_pooling_updates(task)
                 to_update.apply(pooling_params)
 
-            polar_ops, polar_program = validate_request_overrides(
-                self.polar_runtime, new_req_data
+            active_layers = validate_request_active_layers(
+                self.dynamic_depth_runtime, new_req_data
             )
 
             req_state = CachedRequestState(
@@ -1360,8 +1365,7 @@ class GPUModelRunner(
                 num_computed_tokens=new_req_data.num_computed_tokens,
                 output_token_ids=[],
                 lora_request=new_req_data.lora_request,
-                polar_ops=polar_ops,
-                polar_program=polar_program,
+                active_layers=active_layers,
             )
             self.requests[req_id] = req_state
             self.late_interaction_runner.register_request(req_id, pooling_params)
@@ -1507,6 +1511,12 @@ class GPUModelRunner(
                 # The request is resumed from preemption.
                 # Replace the existing block IDs with the new ones.
                 req_state.block_ids = new_block_ids
+                if self.dynamic_depth_runtime is not None:
+                    req_state.active_layers = (
+                        self.dynamic_depth_runtime.validate_cached_active_layers(
+                            req_id, req_state.active_layers
+                        )
+                    )
 
             if req_index is None:
                 # The request is not in the persistent batch.
@@ -1699,8 +1709,8 @@ class GPUModelRunner(
         req_state.prompt_embeds = new_req_data.prompt_embeds
         req_state.sampling_params = new_req_data.sampling_params
         req_state.pooling_params = new_req_data.pooling_params
-        req_state.polar_ops, req_state.polar_program = validate_request_overrides(
-            self.polar_runtime, new_req_data
+        req_state.active_layers = validate_request_active_layers(
+            self.dynamic_depth_runtime, new_req_data
         )
         self.late_interaction_runner.register_request(req_id, req_state.pooling_params)
         req_state.block_ids = new_req_data.block_ids
@@ -2684,9 +2694,9 @@ class GPUModelRunner(
                 else:
                     _build_attn_group_metadata(kv_cache_gid, attn_gid, cm)
                     if layer_execution_plan is not None:
-                        assert self.polar_runtime is not None
+                        assert self.dynamic_depth_runtime is not None
                         assert isinstance(attn_metadata, dict)
-                        self.polar_runtime.build_attention_metadata(
+                        self.dynamic_depth_runtime.build_attention_metadata(
                             layer_execution_plan,
                             kv_cache_gid,
                             cm,
@@ -4292,8 +4302,8 @@ class GPUModelRunner(
         for gid, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups):
             slot_mapping = slot_mappings_by_gid[gid]
             if layer_execution_plan is not None:
-                assert self.polar_runtime is not None
-                self.polar_runtime.mask_slot_mappings(
+                assert self.dynamic_depth_runtime is not None
+                self.dynamic_depth_runtime.mask_slot_mappings(
                     layer_execution_plan, slot_mapping, kv_cache_group.layer_names
                 )
             for layer_name in kv_cache_group.layer_names:
@@ -4521,7 +4531,7 @@ class GPUModelRunner(
             ubatch_slices_attn = ubatch_slices_padded if pad_attn else ubatch_slices
 
             layer_execution_plan = (
-                self.polar_runtime.build_plan(
+                self.dynamic_depth_runtime.build_plan(
                     self.input_batch,
                     self.query_start_loc,
                     num_tokens_padded
@@ -4529,12 +4539,12 @@ class GPUModelRunner(
                     else num_tokens_unpadded,
                     num_tokens_unpadded,
                 )
-                if self.polar_runtime is not None
+                if self.dynamic_depth_runtime is not None
                 and self.kv_cache_config.kv_cache_groups
                 else None
             )
-            if self.polar_runtime is not None:
-                self.polar_runtime.validate_step(
+            if self.dynamic_depth_runtime is not None:
+                self.dynamic_depth_runtime.validate_step(
                     layer_execution_plan,
                     ubatch_slices_padded,
                     self._attn_group_iterator(),

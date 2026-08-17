@@ -47,3 +47,23 @@ batch = await client.completions.create(
 
 !!! note
     `vllm_xargs` is assigned to `SamplingParams.extra_args` under the hood, so code which uses `SamplingParams.extra_args` is compatible with both offline and online scenarios.
+
+## Per-request layer subsets
+
+`Qwen3DynamicDepthForCausalLM` lets each request execute a subset of the
+model's transformer layers. Select that architecture in the Hugging Face model
+configuration, enable eager execution, and pass ascending layer indices through
+`SamplingParams.extra_args`:
+
+``` python
+SamplingParams(extra_args={"active_layers": [0, 1, 2, 5]})
+```
+
+The list must be non-empty, ascending, unique, and within the model depth.
+Omitting `active_layers` executes every layer with the stock Qwen3 forward path.
+
+Compact execution gathers participating token rows and is the default. Set
+`VLLM_DYNAMIC_DEPTH_EXEC_MODE=masked` to use the reference path, which executes
+active layers over the full batch and masks nonparticipating rows. Dynamic depth
+currently supports Qwen3 in eager mode only; CUDA graphs and pipeline
+parallelism are not supported.

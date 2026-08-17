@@ -31,7 +31,7 @@ from vllm.utils import length_from_prompt_token_ids_or_embeds, random_uuid
 from vllm.utils.async_utils import make_async
 from vllm.utils.jsontree import json_iter_leaves
 from vllm.v1.engine import EngineCoreRequest
-from vllm.v1.worker.polar import get_cache_salt
+from vllm.v1.worker.dynamic_depth import get_cache_salt
 
 logger = init_logger(__name__)
 

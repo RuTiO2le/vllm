@@ -158,6 +158,16 @@ def test_resolve_cudagraph_mode_adjusts_spec_decode_sizes_only_for_v1(
         ),
         (
             SimpleNamespace(
+                model="Qwen/Qwen3-0.6B",
+                architectures=["Qwen3DynamicDepthForCausalLM"],
+                runner_type="generate",
+                is_moe=False,
+                is_quantized=False,
+            ),
+            False,
+        ),
+        (
+            SimpleNamespace(
                 model="meta-llama/Llama-3.2-1B",
                 architectures=["LlamaForCausalLM"],
                 runner_type="generate",
