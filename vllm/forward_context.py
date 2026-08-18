@@ -156,6 +156,7 @@ class ForwardContext:
     is_padding: torch.Tensor | None = None
 
     layer_execution_plan: Any | None = None
+    polar_plan_expected: bool = False
 
     # If True, bypass the compiled model call, e.g. by using .forward() directly
     skip_compiled: bool = False
@@ -223,6 +224,7 @@ def create_forward_context(
     skip_compiled: bool = False,
     is_padding: torch.Tensor | None = None,
     layer_execution_plan: Any | None = None,
+    polar_plan_expected: bool = False,
 ):
     if vllm_config.compilation_config.fast_moe_cold_start:
         all_moe_layers = vllm_config.compilation_config.static_all_moe_layers
@@ -242,6 +244,7 @@ def create_forward_context(
         additional_kwargs=additional_kwargs or {},
         is_padding=is_padding,
         layer_execution_plan=layer_execution_plan,
+        polar_plan_expected=polar_plan_expected,
     )
 
 
@@ -273,6 +276,7 @@ def set_forward_context(
     skip_compiled: bool = False,
     is_padding: torch.Tensor | None = None,
     layer_execution_plan: Any | None = None,
+    polar_plan_expected: bool = False,
 ):
     """A context manager that stores the current forward context,
     can be attention metadata, etc.
@@ -343,6 +347,7 @@ def set_forward_context(
         skip_compiled,
         is_padding=is_padding,
         layer_execution_plan=layer_execution_plan,
+        polar_plan_expected=polar_plan_expected,
     )
 
     try:

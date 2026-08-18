@@ -35,6 +35,21 @@ PolarSegmentation = tuple[int, ...]
 PolarRepeatableSegments = tuple[int, ...]
 
 
+def _get_polar_execution_plan(
+    architecture: str,
+) -> LayerExecutionPlan | None:
+    if not is_forward_context_available():
+        return None
+    forward_context = get_forward_context()
+    polar_plan = forward_context.layer_execution_plan
+    if forward_context.polar_plan_expected and polar_plan is None:
+        raise RuntimeError(
+            f"{architecture} forward expected a PoLar layer execution plan, "
+            "but ForwardContext.layer_execution_plan was None"
+        )
+    return polar_plan
+
+
 def _segmentation_error(
     architecture: str,
     value: object,
@@ -382,11 +397,7 @@ class PolarModelMixin:
         residual = None
 
         aux_hidden_states = self._maybe_add_hidden_state([], 0, hidden_states, residual)
-        polar_plan = (
-            get_forward_context().layer_execution_plan
-            if is_forward_context_available()
-            else None
-        )
+        polar_plan = _get_polar_execution_plan(self.polar_architecture)
         if polar_plan is None:
             for execution_idx, layer in enumerate(self.layers, start=1):
                 hidden_states, residual = layer(positions, hidden_states, residual, 0)

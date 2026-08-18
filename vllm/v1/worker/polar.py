@@ -300,14 +300,29 @@ def _validate_polar_segmentation(model_config: Any) -> tuple[int, ...] | None:
     return tuple(segmentation)
 
 
-def _is_polar_model(model_config: Any) -> bool:
+def _get_polar_architecture(model_config: Any) -> str | None:
+    resolved_architecture = getattr(model_config, "architecture", None)
+    if isinstance(resolved_architecture, str) and resolved_architecture.startswith(
+        "Polar"
+    ):
+        return resolved_architecture
     config = model_config.hf_config.get_text_config()
     architectures = getattr(config, "architectures", None)
-    has_polar_architecture = isinstance(architectures, list) and any(
-        isinstance(architecture, str) and architecture.startswith("Polar")
-        for architecture in architectures
+    if not isinstance(architectures, list):
+        return None
+    return next(
+        (
+            architecture
+            for architecture in architectures
+            if isinstance(architecture, str) and architecture.startswith("Polar")
+        ),
+        None,
     )
-    return has_polar_architecture or any(
+
+
+def _has_polar_configuration(model_config: Any) -> bool:
+    config = model_config.hf_config.get_text_config()
+    return any(
         getattr(config, field, None) is not None
         for field in ("polar_program", "polar_segmentation")
     )
@@ -767,6 +782,22 @@ class PolarRuntime:
         self._request_indices_cache: tuple[torch.Tensor, ...] | None = None
         self._request_indices_cpu_cache: tuple[torch.Tensor, ...] | None = None
         self._order_cache: dict[PolarProgramMultiset, _PolarSchedule] = {}
+        if segment_config is None:
+            segment_count = len(default_program)
+            repeatable_segment_count = sum(
+                op == "repeat" for _start, _size, op in default_program
+            )
+        else:
+            segment_count = len(segment_config.segmentation)
+            repeatable_segment_count = len(segment_config.repeatable_segments)
+        logger.info(
+            "PoLar runtime: enabled=True, model_depth=%d, segments=%d, "
+            "repeatable_segments=%d, execution_mode=%s",
+            depth,
+            segment_count,
+            repeatable_segment_count,
+            exec_mode,
+        )
 
     @classmethod
     def from_config(
@@ -776,7 +807,14 @@ class PolarRuntime:
     ) -> PolarRuntime | None:
         """Create a runtime when the model is configured for PoLar."""
         model_config = vllm_config.model_config
-        if not _is_polar_model(model_config):
+        polar_architecture = _get_polar_architecture(model_config)
+        polar_configured = _has_polar_configuration(model_config)
+        if polar_architecture is not None and not polar_configured:
+            raise ValueError(
+                f"{polar_architecture} requires a usable PoLar configuration; "
+                "set polar_segmentation or polar_program"
+            )
+        if polar_architecture is None and not polar_configured:
             return None
 
         segmentation = _validate_polar_segmentation(model_config)
@@ -849,6 +887,22 @@ class PolarRuntime:
         if num_reqs == 0:
             return None
 
+        programs = tuple(
+            program
+            or (
+                _polar_program_from_ops(self._segment_config.segmentation, ops)
+                if ops is not None and self._segment_config is not None
+                else self.default_program
+            )
+            for program, ops in zip(
+                input_batch.polar_programs[:num_reqs],
+                input_batch.polar_ops[:num_reqs],
+                strict=True,
+            )
+        )
+        non_default_program_count = sum(
+            program != self.default_program for program in programs
+        )
         has_program_override = any(
             program is not None for program in input_batch.polar_programs[:num_reqs]
         )
@@ -885,19 +939,6 @@ class PolarRuntime:
                             participation_cpu[req_idx, repeat_wave_idx] = op == "repeat"
             greedy_wave_count = len(wave_order)
         else:
-            programs = tuple(
-                program
-                or (
-                    _polar_program_from_ops(segment_config.segmentation, ops)
-                    if ops is not None and segment_config is not None
-                    else self.default_program
-                )
-                for program, ops in zip(
-                    input_batch.polar_programs[:num_reqs],
-                    input_batch.polar_ops[:num_reqs],
-                    strict=True,
-                )
-            )
             program_multiset = _polar_program_multiset(programs)
             cohort_count = len(program_multiset)
             order_start = time.perf_counter()
@@ -1037,7 +1078,7 @@ class PolarRuntime:
             for wave_indices, mask_id in zip(block_waves, block_mask_ids, strict=True)
         )
 
-        return LayerExecutionPlan(
+        plan = LayerExecutionPlan(
             wave_order=wave_order,
             token_masks=token_masks,
             token_masks_by_id=token_masks_by_id,
@@ -1064,6 +1105,20 @@ class PolarRuntime:
             cohort_count=cohort_count,
             compact_metadata_cache={},
         )
+        scheduled_wave_count = len(plan.wave_order)
+        skipped_wave_count = sum(plan.empty)
+        logger.debug(
+            "PoLar step: requests=%d, non_default_programs=%d, "
+            "waves_scheduled=%d, waves_executed=%d, waves_skipped=%d, "
+            "participation_masks=%d",
+            num_reqs,
+            non_default_program_count,
+            scheduled_wave_count,
+            scheduled_wave_count - skipped_wave_count,
+            skipped_wave_count,
+            len(plan.token_masks_by_id),
+        )
+        return plan
 
     def mask_slot_mappings(
         self,

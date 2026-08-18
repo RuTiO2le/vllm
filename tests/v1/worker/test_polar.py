@@ -1,9 +1,107 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from types import SimpleNamespace
+
 import pytest
+import torch
 
 import vllm.v1.worker.polar as polar_module
+from vllm.forward_context import ForwardContext, override_forward_context
+from vllm.model_executor.models.polar_qwen import _get_polar_execution_plan
+
+
+class _FakeHfConfig:
+    def __init__(self, text_config):
+        self.text_config = text_config
+
+    def get_text_config(self):
+        return self.text_config
+
+
+def _make_vllm_config(**config_values):
+    text_config = SimpleNamespace(**config_values)
+    model_config = SimpleNamespace(hf_config=_FakeHfConfig(text_config))
+    return SimpleNamespace(model_config=model_config)
+
+
+def test_polar_forward_requires_plan_only_when_real_step_marks_it_expected():
+    dummy_context = ForwardContext(
+        no_compile_layers={},
+        attn_metadata={},
+        slot_mapping={},
+    )
+    with override_forward_context(dummy_context):
+        assert _get_polar_execution_plan("PolarQwen3ForCausalLM") is None
+
+    real_context = ForwardContext(
+        no_compile_layers={},
+        attn_metadata={},
+        slot_mapping={},
+        polar_plan_expected=True,
+    )
+    with (
+        override_forward_context(real_context),
+        pytest.raises(
+            RuntimeError,
+            match=(
+                r"PolarQwen3ForCausalLM forward expected a PoLar layer "
+                r"execution plan, but ForwardContext.layer_execution_plan was None"
+            ),
+        ),
+    ):
+        _get_polar_execution_plan("PolarQwen3ForCausalLM")
+
+
+def test_polar_architecture_requires_usable_configuration():
+    vllm_config = _make_vllm_config(
+        architectures=["Qwen3ForCausalLM"],
+        num_hidden_layers=2,
+    )
+    vllm_config.model_config.architecture = "PolarQwen3ForCausalLM"
+
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"PolarQwen3ForCausalLM requires a usable PoLar configuration; "
+            r"set polar_segmentation or polar_program"
+        ),
+    ):
+        polar_module.PolarRuntime.from_config(vllm_config, torch.device("cpu"))
+
+
+def test_polar_runtime_logs_startup_and_step_summary(caplog):
+    vllm_config = _make_vllm_config(
+        architectures=["PolarQwen3ForCausalLM"],
+        num_hidden_layers=2,
+        polar_segmentation=[1, 1],
+        polar_repeatable_segments=[],
+    )
+
+    with caplog.at_level("DEBUG", logger=polar_module.__name__):
+        runtime = polar_module.PolarRuntime.from_config(
+            vllm_config, torch.device("cpu")
+        )
+        assert runtime is not None
+        input_batch = SimpleNamespace(
+            num_reqs=2,
+            polar_programs=[None, None],
+            polar_ops=[("keep", "skip"), ("keep", "skip")],
+        )
+        query_start_loc = SimpleNamespace(
+            cpu=torch.tensor([0, 1, 2]),
+            gpu=torch.tensor([0, 1, 2]),
+        )
+        runtime.build_plan(input_batch, query_start_loc, 2, 2)
+
+    assert (
+        "PoLar runtime: enabled=True, model_depth=2, segments=2, "
+        "repeatable_segments=0, execution_mode=compact" in caplog.text
+    )
+    assert (
+        "PoLar step: requests=2, non_default_programs=2, waves_scheduled=2, "
+        "waves_executed=1, waves_skipped=1, participation_masks=2" in caplog.text
+    )
 
 
 def test_validate_polar_ops_rejects_program_that_executes_no_layers():
