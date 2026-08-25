@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Inference-only Qwen2 model with per-request layer skipping."""
+"""Inference-only Qwen2 model with per-request PoLar programs.
+
+Each layer owns two attention-cache instances so request programs can repeat
+segments independently of engine-wide segmentation boundaries.
+"""
 
 import torch
 from torch import nn
@@ -16,6 +20,7 @@ from .polar_qwen import (
     PolarAttentionBase,
     PolarDecoderLayerMixin,
     PolarModelMixin,
+    attention_instances_for_layer,
     initialize_polar_causal_lm,
 )
 from .qwen2 import Qwen2ForCausalLM, Qwen2MLP, Qwen2Model
@@ -27,6 +32,7 @@ class PolarQwen2Attention(PolarAttentionBase):
     def __init__(
         self,
         config: Qwen2Config,
+        instances: tuple[int, ...],
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
@@ -48,6 +54,8 @@ class PolarQwen2Attention(PolarAttentionBase):
             qkv_bias=True,
             rope_parameters=config.rope_parameters,
             max_position=config.max_position_embeddings,
+            instances=instances,
+            depth=config.num_hidden_layers,
             cache_config=cache_config,
             quant_config=quant_config,
             prefix=prefix,
@@ -84,8 +92,10 @@ class PolarQwen2DecoderLayer(PolarDecoderLayerMixin, nn.Module):
         super().__init__()
         self.hidden_size = config.hidden_size
         set_default_rope_theta(config, default_theta=1000000)
+        instances = attention_instances_for_layer(config, prefix, _ARCHITECTURE)
         self.self_attn = PolarQwen2Attention(
             config=config,
+            instances=instances,
             cache_config=cache_config,
             quant_config=quant_config,
             prefix=f"{prefix}.self_attn",

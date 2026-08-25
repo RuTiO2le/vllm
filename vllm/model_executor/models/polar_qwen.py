@@ -13,6 +13,7 @@ from vllm.forward_context import (
     get_forward_context,
     is_forward_context_available,
 )
+from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention, EncoderOnlyAttention
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -21,11 +22,17 @@ from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backend import AttentionType
-from vllm.v1.worker.polar import LayerExecutionPlan
+from vllm.v1.worker.polar import (
+    LayerExecutionPlan,
+    LayerExecutionWave,
+)
 
 from .utils import PPMissingLayer, extract_layer_index, maybe_prefix
 
+logger = init_logger(__name__)
+
 PolarSegmentation = tuple[int, ...]
+PolarRepeatableSegments = tuple[int, ...]
 
 
 def _segmentation_error(
@@ -75,8 +82,80 @@ def validate_segmentation(
     return tuple(normalized)
 
 
+def validate_repeatable_segments(
+    repeatable_segments: object,
+    segment_count: int,
+    architecture: str,
+) -> PolarRepeatableSegments:
+    if repeatable_segments is None:
+        return tuple(range(segment_count))
+    if not isinstance(repeatable_segments, list):
+        raise ValueError(
+            f"{architecture} polar_repeatable_segments "
+            f"{repeatable_segments!r} is invalid: expected a list of unique "
+            f"segment indices from 0 to {segment_count - 1}"
+        )
+
+    normalized: list[int] = []
+    for segment_idx in repeatable_segments:
+        if (
+            not isinstance(segment_idx, int)
+            or isinstance(segment_idx, bool)
+            or not 0 <= segment_idx < segment_count
+        ):
+            raise ValueError(
+                f"{architecture} polar_repeatable_segments "
+                f"{repeatable_segments!r} is invalid: segment index "
+                f"{segment_idx!r} is outside 0 to {segment_count - 1}"
+            )
+        if segment_idx in normalized:
+            raise ValueError(
+                f"{architecture} polar_repeatable_segments "
+                f"{repeatable_segments!r} is invalid: segment index "
+                f"{segment_idx} is duplicated"
+            )
+        normalized.append(segment_idx)
+    return tuple(normalized)
+
+
+def segment_index_for_layer(
+    layer_idx: int,
+    segmentation: PolarSegmentation,
+) -> int:
+    end = 0
+    for segment_idx, size in enumerate(segmentation):
+        end += size
+        if layer_idx < end:
+            return segment_idx
+    raise AssertionError(f"Layer {layer_idx} is outside polar_segmentation")
+
+
+def build_wave_order(
+    segmentation: PolarSegmentation,
+    repeatable_segments: PolarRepeatableSegments,
+) -> tuple[LayerExecutionWave, ...]:
+    repeatable = frozenset(repeatable_segments)
+    waves: list[LayerExecutionWave] = []
+    start = 0
+    for segment_idx, size in enumerate(segmentation):
+        waves.append((start, size, 0))
+        if segment_idx in repeatable:
+            waves.append((start, size, 1))
+        start += size
+    return tuple(waves)
+
+
+def attention_instances_for_layer(
+    config: Any,
+    prefix: str,
+    architecture: str,
+) -> tuple[int, ...]:
+    del config, prefix, architecture
+    return (0, 1)
+
+
 class PolarAttentionBase(nn.Module):
-    """Attention projections for a layer in a dynamic-depth model."""
+    """Attention projections and execution-private cache instances."""
 
     def __init__(
         self,
@@ -88,6 +167,8 @@ class PolarAttentionBase(nn.Module):
         qkv_bias: bool,
         rope_parameters: dict[str, Any],
         max_position: int,
+        instances: tuple[int, ...],
+        depth: int,
         cache_config: CacheConfig | None,
         quant_config: QuantizationConfig | None,
         prefix: str,
@@ -141,23 +222,35 @@ class PolarAttentionBase(nn.Module):
             if attn_type == AttentionType.ENCODER_ONLY
             else Attention
         )
-        self.attn = attn_cls(
-            self.num_heads,
-            self.head_dim,
-            self.scaling,
-            num_kv_heads=self.num_kv_heads,
-            cache_config=cache_config,
-            quant_config=quant_config,
-            per_layer_sliding_window=per_layer_sliding_window,
-            prefix=f"{prefix}.attn",
-            attn_type=attn_type,
-            **{
-                "layer_idx": extract_layer_index(prefix),
-                "dual_chunk_attention_config": dual_chunk_attention_config,
-            }
-            if dual_chunk_attention_config
-            else {},
-        )
+        self.attn: nn.Module | None = None
+        self.repeat_attn: nn.Module | None = None
+        layer_idx = extract_layer_index(prefix)
+        for instance_idx in instances:
+            virtual_layer_idx = layer_idx + instance_idx * depth
+            virtual_prefix = prefix.replace(
+                f"layers.{layer_idx}", f"layers.{virtual_layer_idx}", 1
+            )
+            attention = attn_cls(
+                self.num_heads,
+                self.head_dim,
+                self.scaling,
+                num_kv_heads=self.num_kv_heads,
+                cache_config=cache_config,
+                quant_config=quant_config,
+                per_layer_sliding_window=per_layer_sliding_window,
+                prefix=f"{virtual_prefix}.attn",
+                attn_type=attn_type,
+                **{
+                    "layer_idx": virtual_layer_idx,
+                    "dual_chunk_attention_config": dual_chunk_attention_config,
+                }
+                if dual_chunk_attention_config
+                else {},
+            )
+            if instance_idx == 0:
+                self.attn = attention
+            else:
+                self.repeat_attn = attention
 
     def _normalize_query_key(
         self,
@@ -170,18 +263,22 @@ class PolarAttentionBase(nn.Module):
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
+        instance_idx: int,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
         query, key, value = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         query, key = self._normalize_query_key(query, key)
         query, key = self.rotary_emb(positions, query, key)
-        attn_output = self.attn(query, key, value)
+        attention = self.attn if instance_idx == 0 else self.repeat_attn
+        if attention is None:
+            raise AssertionError(f"Attention instance {instance_idx} was not created")
+        attn_output = attention(query, key, value)
         output, _ = self.o_proj(attn_output)
         return output
 
 
 class PolarDecoderLayerMixin:
-    """Shared decoder execution for dynamic-depth model variants."""
+    """Shared decoder execution with a selected attention-cache instance."""
 
     input_layernorm: nn.Module
     self_attn: nn.Module
@@ -193,13 +290,14 @@ class PolarDecoderLayerMixin:
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
+        instance_idx: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
-        hidden_states = self.self_attn(positions, hidden_states)
+        hidden_states = self.self_attn(positions, hidden_states, instance_idx)
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
         hidden_states = self.mlp(hidden_states)
         return hidden_states, residual
@@ -225,15 +323,37 @@ class PolarModelMixin:
         configured_segmentation = getattr(config, "polar_segmentation", None)
         if configured_segmentation is None:
             self.polar_segmentation = None
+            self.polar_repeatable_segments = None
+            self.polar_wave_order = None
         else:
             self.polar_segmentation = validate_segmentation(
                 configured_segmentation,
                 config.num_hidden_layers,
                 self.polar_architecture,
             )
+            self.polar_repeatable_segments = validate_repeatable_segments(
+                getattr(config, "polar_repeatable_segments", None),
+                len(self.polar_segmentation),
+                self.polar_architecture,
+            )
+            self.polar_wave_order = build_wave_order(
+                self.polar_segmentation, self.polar_repeatable_segments
+            )
         self._initialize_polar_backbone(
             vllm_config=vllm_config,
             prefix=prefix,
+        )
+        attention_prefixes = [
+            attention.layer_name
+            for layer in self.layers
+            for attention in (layer.self_attn.attn, layer.self_attn.repeat_attn)
+            if attention is not None
+        ]
+        logger.info(
+            "%s instantiated %d attention layers: %s",
+            self.polar_architecture,
+            len(attention_prefixes),
+            attention_prefixes,
         )
 
     def _initialize_polar_backbone(
@@ -269,7 +389,7 @@ class PolarModelMixin:
         )
         if polar_plan is None:
             for execution_idx, layer in enumerate(self.layers, start=1):
-                hidden_states, residual = layer(positions, hidden_states, residual)
+                hidden_states, residual = layer(positions, hidden_states, residual, 0)
                 self._maybe_add_hidden_state(
                     aux_hidden_states, execution_idx, hidden_states, residual
                 )
@@ -308,11 +428,16 @@ class PolarModelMixin:
                     f"PoLar forward plan has an invalid number of {field_name}: "
                     f"got {len(values)}, expected {expected_waves}"
                 )
-        for layer_idx in polar_plan.wave_order:
-            if not 0 <= layer_idx < len(self.layers):
+        for start, size, instance_idx in polar_plan.wave_order:
+            if (
+                not 0 <= start < len(self.layers)
+                or not 1 <= size <= 4
+                or start + size > len(self.layers)
+                or instance_idx not in (0, 1)
+            ):
                 raise ValueError(
                     "PoLar forward plan contains an invalid wave "
-                    f"{layer_idx!r} for depth {len(self.layers)}"
+                    f"{(start, size, instance_idx)!r} for depth {len(self.layers)}"
                 )
         if polar_plan.exec_mode == "masked":
             return self._forward_polar_masked(
@@ -351,13 +476,20 @@ class PolarModelMixin:
         polar_plan: LayerExecutionPlan,
         mask_id: int,
         layer_idx: int,
+        instance_idx: int,
     ) -> None:
         context = get_forward_context()
         if not isinstance(context.attn_metadata, dict) or not isinstance(
             context.slot_mapping, dict
         ):
             raise RuntimeError("PoLar execution does not support microbatching")
-        attention = self.layers[layer_idx].self_attn.attn
+        attention = (
+            self.layers[layer_idx].self_attn.attn
+            if instance_idx == 0
+            else self.layers[layer_idx].self_attn.repeat_attn
+        )
+        if attention is None:
+            raise AssertionError(f"Attention instance {instance_idx} was not created")
         layer_name = attention.layer_name
         metadata_by_layer = polar_plan.attn_metadata_by_id[mask_id]
         slot_mappings_by_layer = polar_plan.slot_mappings_by_id[mask_id]
@@ -381,43 +513,48 @@ class PolarModelMixin:
         aux_hidden_states: list[torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         execution_idx = 0
-        for wave_idx, (layer_idx, token_mask) in enumerate(
+        for wave_idx, ((start, size, instance_idx), token_mask) in enumerate(
             zip(polar_plan.wave_order, polar_plan.token_masks, strict=True)
         ):
             self._validate_token_mask(token_mask, hidden_states.shape[0])
             if polar_plan.empty[wave_idx]:
+                for _ in range(size):
+                    execution_idx += 1
+                    self._maybe_add_hidden_state(
+                        aux_hidden_states, execution_idx, hidden_states, residual
+                    )
+                continue
+            row_mask = token_mask.unsqueeze(-1)
+            for layer_idx in range(start, start + size):
+                self._activate_polar_wave(
+                    polar_plan,
+                    polar_plan.wave_mask_ids[wave_idx],
+                    layer_idx,
+                    instance_idx,
+                )
+                previous_hidden_states = hidden_states
+                previous_residual = residual
+                next_hidden_states, next_residual = self.layers[layer_idx](
+                    positions, hidden_states, residual, instance_idx
+                )
+                if previous_residual is None:
+                    hidden_states = torch.where(
+                        row_mask,
+                        next_hidden_states,
+                        torch.zeros_like(previous_hidden_states),
+                    )
+                    residual = torch.where(
+                        row_mask, next_residual, previous_hidden_states
+                    )
+                else:
+                    hidden_states = torch.where(
+                        row_mask, next_hidden_states, previous_hidden_states
+                    )
+                    residual = torch.where(row_mask, next_residual, previous_residual)
                 execution_idx += 1
                 self._maybe_add_hidden_state(
                     aux_hidden_states, execution_idx, hidden_states, residual
                 )
-                continue
-            row_mask = token_mask.unsqueeze(-1)
-            self._activate_polar_wave(
-                polar_plan,
-                polar_plan.wave_mask_ids[wave_idx],
-                layer_idx,
-            )
-            previous_hidden_states = hidden_states
-            previous_residual = residual
-            next_hidden_states, next_residual = self.layers[layer_idx](
-                positions, hidden_states, residual
-            )
-            if previous_residual is None:
-                hidden_states = torch.where(
-                    row_mask,
-                    next_hidden_states,
-                    torch.zeros_like(previous_hidden_states),
-                )
-                residual = torch.where(row_mask, next_residual, previous_hidden_states)
-            else:
-                hidden_states = torch.where(
-                    row_mask, next_hidden_states, previous_hidden_states
-                )
-                residual = torch.where(row_mask, next_residual, previous_residual)
-            execution_idx += 1
-            self._maybe_add_hidden_state(
-                aux_hidden_states, execution_idx, hidden_states, residual
-            )
         return hidden_states, residual
 
     def _gather_polar_rows(
@@ -467,18 +604,21 @@ class PolarModelMixin:
             self._validate_token_mask(token_mask, hidden_states.shape[0])
             if polar_plan.all_participate_by_id[mask_id]:
                 for wave_idx in block.wave_indices:
-                    layer_idx = polar_plan.wave_order[wave_idx]
-                    self._activate_polar_wave(polar_plan, mask_id, layer_idx)
-                    hidden_states, residual = self.layers[layer_idx](
-                        positions, hidden_states, residual
-                    )
-                    execution_idx += 1
-                    self._maybe_add_hidden_state(
-                        aux_hidden_states,
-                        execution_idx,
-                        hidden_states,
-                        residual,
-                    )
+                    start, size, instance_idx = polar_plan.wave_order[wave_idx]
+                    for layer_idx in range(start, start + size):
+                        self._activate_polar_wave(
+                            polar_plan, mask_id, layer_idx, instance_idx
+                        )
+                        hidden_states, residual = self.layers[layer_idx](
+                            positions, hidden_states, residual, instance_idx
+                        )
+                        execution_idx += 1
+                        self._maybe_add_hidden_state(
+                            aux_hidden_states,
+                            execution_idx,
+                            hidden_states,
+                            residual,
+                        )
                 continue
 
             row_indices = polar_plan.token_indices_by_id[mask_id]
@@ -486,14 +626,18 @@ class PolarModelMixin:
                 self._gather_polar_rows(positions, hidden_states, residual, row_indices)
             )
             for wave_idx in block.wave_indices:
-                layer_idx = polar_plan.wave_order[wave_idx]
-                self._activate_polar_wave(polar_plan, mask_id, layer_idx)
-                compact_hidden_states, compact_residual = self.layers[layer_idx](
-                    compact_positions,
-                    compact_hidden_states,
-                    compact_residual,
-                )
-                execution_idx += 1
+                start, size, instance_idx = polar_plan.wave_order[wave_idx]
+                for layer_idx in range(start, start + size):
+                    self._activate_polar_wave(
+                        polar_plan, mask_id, layer_idx, instance_idx
+                    )
+                    compact_hidden_states, compact_residual = self.layers[layer_idx](
+                        compact_positions,
+                        compact_hidden_states,
+                        compact_residual,
+                        instance_idx,
+                    )
+                    execution_idx += 1
             assert compact_residual is not None
             hidden_states, residual = self._scatter_polar_rows(
                 hidden_states,

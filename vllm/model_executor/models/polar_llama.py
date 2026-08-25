@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Inference-only Llama model with per-request layer skipping."""
+"""Inference-only Llama model with per-request PoLar programs."""
 
 from torch import nn
 from transformers import LlamaConfig
@@ -14,6 +14,7 @@ from .polar_qwen import (
     PolarAttentionBase,
     PolarDecoderLayerMixin,
     PolarModelMixin,
+    attention_instances_for_layer,
     initialize_polar_causal_lm,
 )
 from .utils import extract_layer_index
@@ -25,6 +26,7 @@ class PolarLlamaAttention(PolarAttentionBase):
     def __init__(
         self,
         config: LlamaConfig,
+        instances: tuple[int, ...],
         vllm_config: VllmConfig,
         prefix: str = "",
         per_layer_sliding_window: int | None = None,
@@ -54,6 +56,8 @@ class PolarLlamaAttention(PolarAttentionBase):
             o_proj_bias=o_proj_bias,
             rope_parameters=config.rope_parameters,
             max_position=getattr(config, "max_position_embeddings", 8192),
+            instances=instances,
+            depth=config.num_hidden_layers,
             cache_config=vllm_config.cache_config,
             quant_config=vllm_config.quant_config,
             prefix=prefix,
@@ -73,6 +77,7 @@ class PolarLlamaDecoderLayer(PolarDecoderLayerMixin, nn.Module):
         super().__init__()
         config = config or vllm_config.model_config.hf_config
         self.hidden_size = config.hidden_size
+        instances = attention_instances_for_layer(config, prefix, _ARCHITECTURE)
 
         per_layer_sliding_window = None
         if layer_types := getattr(config, "layer_types", None):
@@ -82,6 +87,7 @@ class PolarLlamaDecoderLayer(PolarDecoderLayerMixin, nn.Module):
 
         self.self_attn = PolarLlamaAttention(
             config=config,
+            instances=instances,
             vllm_config=vllm_config,
             prefix=f"{prefix}.self_attn",
             per_layer_sliding_window=per_layer_sliding_window,

@@ -1,10 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from types import SimpleNamespace
-
 import pytest
-import torch
 
 import vllm.v1.worker.polar as polar_module
 
@@ -24,6 +21,7 @@ def test_validate_polar_ops_rejects_program_that_executes_no_layers():
             all_skip,
             True,
             expected_segment_count=3,
+            repeatable_segments=(0, 1, 2),
         )
 
     assert polar_module._validate_polar_ops(
@@ -31,24 +29,15 @@ def test_validate_polar_ops_rejects_program_that_executes_no_layers():
         ["skip", "keep", "skip"],
         True,
         expected_segment_count=3,
+        repeatable_segments=(0, 1, 2),
     ) == ("skip", "keep", "skip")
-
-
-def test_validate_polar_ops_rejects_repeat_in_skip_only_build():
-    with pytest.raises(ValueError, match=r"this build supports skipping only"):
-        polar_module._validate_polar_ops(
-            "repeat-request",
-            ["keep", "repeat", "skip"],
-            True,
-            expected_segment_count=3,
-        )
 
 
 def test_validate_polar_program_accepts_independent_segment_boundaries():
     program = [
         [0, 3, "skip"],
         [3, 2, "keep"],
-        [5, 2, "skip"],
+        [5, 2, "repeat"],
         [7, 1, "keep"],
     ]
 
@@ -70,45 +59,99 @@ def test_validate_polar_program_rejects_illegal_programs(program):
         polar_module._validate_polar_program("invalid", program, depth=4)
 
 
-def test_validate_polar_program_rejects_repeat_in_skip_only_build():
-    with pytest.raises(ValueError, match=r"this build supports skipping only"):
-        polar_module._validate_polar_program(
-            "repeat-request", [[0, 4, "repeat"]], depth=4
+def _assert_schedule_advances_exact_frontiers(programs, schedule):
+    multiset = polar_module._polar_program_multiset(programs)
+    expanded = tuple(
+        polar_module._expand_polar_program(program) for program, _count in multiset
+    )
+    cursors = [0] * len(expanded)
+    emitted = []
+    for wave, participants in zip(
+        schedule.wave_order,
+        schedule.participant_program_indices,
+        strict=True,
+    ):
+        execution = (wave[0], wave[2])
+        emitted.append(execution)
+        for program_idx in participants:
+            assert expanded[program_idx][cursors[program_idx]] == execution
+            cursors[program_idx] += 1
+    assert cursors == [len(executions) for executions in expanded]
+    assert all(
+        polar_module._is_subsequence(executions, emitted) for executions in expanded
+    )
+
+
+def test_greedy_schedule_expresses_conflicting_repeat_boundaries():
+    programs = tuple(
+        polar_module._validate_polar_program(name, program, depth=4)
+        for name, program in (
+            ("size-four", [[0, 4, "repeat"]]),
+            ("two-size-two", [[0, 2, "repeat"], [2, 2, "repeat"]]),
         )
+    )
+    multiset = polar_module._polar_program_multiset(programs)
+
+    schedule = polar_module._build_polar_schedule(multiset, wave_budget=12)
+
+    assert not schedule.cohort_fallback
+    assert schedule.greedy_wave_count == 10
+    assert len({(wave[0], wave[2]) for wave in schedule.wave_order}) == 8
+    _assert_schedule_advances_exact_frontiers(programs, schedule)
 
 
-def test_skip_plan_uses_plain_layer_order_and_coalesces_equal_masks():
-    runtime = polar_module.PolarRuntime(
-        depth=4,
-        segment_config=polar_module._PolarSegmentConfig((1, 1, 1, 1)),
-        default_program=((0, 4, "keep"),),
-        exec_mode="compact",
-        device=torch.device("cpu"),
-    )
-    input_batch = SimpleNamespace(
-        num_reqs=2,
-        polar_programs=[None, None],
-        polar_ops=[
-            ("skip", "skip", "keep", "keep"),
-            ("keep", "keep", "keep", "keep"),
-        ],
-    )
-    query_start_loc = SimpleNamespace(
-        cpu=torch.tensor([0, 1, 2]),
-        gpu=torch.tensor([0, 1, 2]),
+def test_greedy_schedule_expresses_unaligned_skip_boundaries():
+    programs = tuple(
+        polar_module._validate_polar_program(name, program, depth=8)
+        for name, program in (
+            (
+                "skip-zero-two",
+                [[0, 3, "skip"], [3, 4, "keep"], [7, 1, "keep"]],
+            ),
+            (
+                "skip-five-six",
+                [
+                    [0, 4, "keep"],
+                    [4, 1, "keep"],
+                    [5, 2, "skip"],
+                    [7, 1, "keep"],
+                ],
+            ),
+        )
     )
 
-    plan = runtime.build_plan(input_batch, query_start_loc, 2, 2)
-
-    assert plan is not None
-    assert plan.wave_order == (0, 1, 2, 3)
-    assert tuple(block.wave_indices for block in plan.execution_blocks) == (
-        (0, 1),
-        (2, 3),
+    schedule = polar_module._build_polar_schedule(
+        polar_module._polar_program_multiset(programs),
+        wave_budget=24,
     )
-    assert [mask.tolist() for mask in plan.token_masks] == [
-        [False, True],
-        [False, True],
-        [True, True],
-        [True, True],
-    ]
+
+    assert not schedule.cohort_fallback
+    _assert_schedule_advances_exact_frontiers(programs, schedule)
+
+
+def test_polar_schedule_cache_key_is_a_program_multiset():
+    first = ((0, 4, "repeat"),)
+    second = ((0, 2, "repeat"), (2, 2, "repeat"))
+
+    assert polar_module._polar_program_multiset(
+        (first, second, first)
+    ) == polar_module._polar_program_multiset((second, first, first))
+
+
+def test_polar_wave_budget_falls_back_to_program_cohorts():
+    programs = (
+        ((0, 4, "repeat"),),
+        ((0, 2, "repeat"), (2, 2, "repeat")),
+    )
+
+    schedule = polar_module._build_polar_schedule(
+        polar_module._polar_program_multiset(programs),
+        wave_budget=8,
+    )
+
+    assert schedule.cohort_fallback
+    assert schedule.greedy_wave_count == 10
+    assert all(
+        len(participants) == 1 for participants in schedule.participant_program_indices
+    )
+    _assert_schedule_advances_exact_frontiers(programs, schedule)
