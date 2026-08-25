@@ -66,6 +66,22 @@ def test_v2_model_runner_env_tri_state(monkeypatch, env_value, expected):
     assert envs.VLLM_USE_V2_MODEL_RUNNER is expected
 
 
+def test_v2_model_runner_rejects_polar_architecture():
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(architecture="PolarQwen3ForCausalLM")
+    )
+
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"PolarQwen3ForCausalLM requires the V1 model runner; the V2 model "
+            r"runner has no per-request layer program support and would silently "
+            r"execute every layer\. Set VLLM_USE_V2_MODEL_RUNNER=0\."
+        ),
+    ):
+        VllmConfig._validate_v2_model_runner(config)
+
+
 @pytest.mark.parametrize(
     "cudagraph_mode",
     [CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL_AND_PIECEWISE],

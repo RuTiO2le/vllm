@@ -8,7 +8,7 @@ import torch
 
 import vllm.v1.worker.polar as polar_module
 from vllm.forward_context import ForwardContext, override_forward_context
-from vllm.model_executor.models.polar_qwen import _get_polar_execution_plan
+from vllm.model_executor.models.polar_qwen import PolarModelMixin
 
 
 class _FakeHfConfig:
@@ -25,32 +25,58 @@ def _make_vllm_config(**config_values):
     return SimpleNamespace(model_config=model_config)
 
 
-def test_polar_forward_requires_plan_only_when_real_step_marks_it_expected():
-    dummy_context = ForwardContext(
-        no_compile_layers={},
-        attn_metadata={},
-        slot_mapping={},
+def test_polar_forward_requires_plan_without_runner_marker():
+    model = SimpleNamespace(
+        polar_architecture="PolarQwen3ForCausalLM",
+        _maybe_add_hidden_state=lambda *args: [],
     )
-    with override_forward_context(dummy_context):
-        assert _get_polar_execution_plan("PolarQwen3ForCausalLM") is None
-
-    real_context = ForwardContext(
+    context = ForwardContext(
         no_compile_layers={},
         attn_metadata={},
         slot_mapping={},
-        polar_plan_expected=True,
     )
     with (
-        override_forward_context(real_context),
+        override_forward_context(context),
         pytest.raises(
             RuntimeError,
             match=(
-                r"PolarQwen3ForCausalLM forward expected a PoLar layer "
+                r"PolarQwen3ForCausalLM forward requires a PoLar layer "
                 r"execution plan, but ForwardContext.layer_execution_plan was None"
             ),
         ),
     ):
-        _get_polar_execution_plan("PolarQwen3ForCausalLM")
+        PolarModelMixin.forward(
+            model,
+            input_ids=None,
+            positions=torch.tensor([0]),
+            inputs_embeds=torch.zeros(1, 1),
+        )
+
+
+def test_polar_dummy_forward_explicitly_allows_missing_plan():
+    context = ForwardContext(
+        no_compile_layers={},
+        attn_metadata={},
+        slot_mapping={},
+        allow_missing_polar_plan=True,
+    )
+    model = SimpleNamespace(
+        polar_architecture="PolarQwen3ForCausalLM",
+        _maybe_add_hidden_state=lambda *args: [],
+        layers=[],
+        norm=lambda hidden_states, residual: (hidden_states, residual),
+    )
+    inputs_embeds = torch.zeros(1, 1)
+
+    with override_forward_context(context):
+        output = PolarModelMixin.forward(
+            model,
+            input_ids=None,
+            positions=torch.tensor([0]),
+            inputs_embeds=inputs_embeds,
+        )
+
+    assert output is inputs_embeds
 
 
 def test_polar_architecture_requires_usable_configuration():

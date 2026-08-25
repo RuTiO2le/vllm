@@ -2478,6 +2478,13 @@ class VllmConfig:
 
     def _validate_v2_model_runner(self) -> None:
         """Check for features not yet supported by the V2 model runner."""
+        model_config = self.model_config
+        if model_config is not None and model_config.architecture.startswith("Polar"):
+            raise ValueError(
+                f"{model_config.architecture} requires the V1 model runner; the V2 "
+                "model runner has no per-request layer program support and would "
+                "silently execute every layer. Set VLLM_USE_V2_MODEL_RUNNER=0."
+            )
         if not HAS_TRITON:
             raise ValueError("Model Runner V2 requires Triton.")
 

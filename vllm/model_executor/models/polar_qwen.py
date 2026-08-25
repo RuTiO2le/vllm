@@ -38,16 +38,15 @@ PolarRepeatableSegments = tuple[int, ...]
 def _get_polar_execution_plan(
     architecture: str,
 ) -> LayerExecutionPlan | None:
-    if not is_forward_context_available():
-        return None
-    forward_context = get_forward_context()
-    polar_plan = forward_context.layer_execution_plan
-    if forward_context.polar_plan_expected and polar_plan is None:
-        raise RuntimeError(
-            f"{architecture} forward expected a PoLar layer execution plan, "
-            "but ForwardContext.layer_execution_plan was None"
-        )
-    return polar_plan
+    if is_forward_context_available():
+        forward_context = get_forward_context()
+        polar_plan = forward_context.layer_execution_plan
+        if polar_plan is not None or forward_context.allow_missing_polar_plan:
+            return polar_plan
+    raise RuntimeError(
+        f"{architecture} forward requires a PoLar layer execution plan, "
+        "but ForwardContext.layer_execution_plan was None"
+    )
 
 
 def _segmentation_error(

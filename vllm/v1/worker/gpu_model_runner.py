@@ -4612,7 +4612,6 @@ class GPUModelRunner(
                 slot_mapping=slot_mappings,
                 skip_compiled=has_encoder_input,
                 layer_execution_plan=layer_execution_plan,
-                polar_plan_expected=self.polar_runtime is not None,
             ),
             record_function_or_nullcontext("gpu_model_runner: forward"),
             self.maybe_get_kv_connector_output(
@@ -6319,6 +6318,7 @@ class GPUModelRunner(
                     batch_descriptor=batch_desc,
                     ubatch_slices=ubatch_slices_padded,
                     slot_mapping=slot_mappings,
+                    allow_missing_polar_plan=True,
                 ),
             ):
                 outputs = self.model(

@@ -353,7 +353,7 @@ class UBatchWrapper:
         dp_metadata,
         batch_descriptor,
         cudagraph_runtime_mode,
-        polar_plan_expected,
+        allow_missing_polar_plan,
     ) -> list[UbatchMetadata]:
         # Create one forward context per ubatch
         forward_contexts = []
@@ -369,7 +369,7 @@ class UBatchWrapper:
                     batch_descriptor=batch_descriptor,
                     cudagraph_runtime_mode=cudagraph_runtime_mode,
                     slot_mapping=slot_mapping[i] if has_slot_mapping else None,
-                    polar_plan_expected=polar_plan_expected,
+                    allow_missing_polar_plan=allow_missing_polar_plan,
                 )
             )
 
@@ -508,7 +508,7 @@ class UBatchWrapper:
                 dp_metadata=ubatch_dp_metadata,
                 batch_descriptor=batch_descriptor,
                 cudagraph_runtime_mode=CUDAGraphMode.NONE,
-                polar_plan_expected=forward_context.polar_plan_expected,
+                allow_missing_polar_plan=forward_context.allow_missing_polar_plan,
             )
             with self.sm_control:
                 return self._capture_ubatches(ubatch_metadata, self.runnable)
@@ -535,7 +535,7 @@ class UBatchWrapper:
                 dp_metadata=ubatch_dp_metadata,
                 batch_descriptor=batch_descriptor,
                 cudagraph_runtime_mode=CUDAGraphMode.NONE,
-                polar_plan_expected=forward_context.polar_plan_expected,
+                allow_missing_polar_plan=forward_context.allow_missing_polar_plan,
             )
             with self.sm_control:
                 return self._run_ubatches(ubatch_metadata, self.runnable)
